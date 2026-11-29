@@ -522,7 +522,12 @@ buggy or hostile agent can't overflow it (a panic in debug builds).
   going silent: when the live events channel closes, the bridge joins the
   receive thread and shows its error (or panic) in the error strip, the
   silent-host notice says "Not receiving any more (…)", and the waiting view
-  drops its "start an agent" hint. Restarting sysmon is the only way back.
+  drops its "start an agent" hint. A **Restart receiving** button in the
+  toolbar binds the socket again and starts a new receive thread
+  (`pipeline::Restarter`), keeping the hosts and their history; if that
+  fails (say the port was taken meanwhile) the error says so and it can be
+  tried again. The restarter holds a sender to the recorder, so recording
+  carries on across the restart rather than stopping with the receiver.
 - **Waking from suspend:** the 200 ms ticker compares `CLOCK_BOOTTIME` with
   `CLOCK_MONOTONIC` (`wake.rs`); their difference is the time spent
   suspended, so a jump of 2 s or more means the monitor just woke. For 30 s

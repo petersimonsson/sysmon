@@ -40,16 +40,51 @@ impl RecorderHandle {
 
 /// What the UI gets from a running receiver.
 pub struct Live {
-    pub events: flume::Receiver<Event>,
     /// The address it listens on, to tell agents where to send.
     pub listen: SocketAddr,
     /// Whether it only accepts data encrypted with a key.
     pub keyed: bool,
     /// Datagrams it turned away, to say why an agent isn't showing up.
     pub rejections: Arc<Rejections>,
-    /// The receive thread, joined once `events` closes to say why it
-    /// stopped. Taken by the app.
-    pub receiver: Option<std::thread::JoinHandle<sysmon_ingest::Stopped>>,
+    /// The receiver started with it. Taken by the app.
+    pub running: Option<Running>,
+    /// Starts another receiver, like the first, once that one has stopped.
+    pub restarter: Restarter,
+}
+
+/// One receive thread and its events.
+pub struct Running {
+    pub events: flume::Receiver<Event>,
+    /// Joined once `events` closes, to say why it stopped.
+    pub thread: std::thread::JoinHandle<sysmon_ingest::Stopped>,
+}
+
+/// Everything needed to start a receiver: the socket's address and key,
+/// and where its datagrams go. It holds a sender to the recorder, so the
+/// recorder keeps running between one receiver stopping and the next.
+pub struct Restarter {
+    listen: SocketAddr,
+    opener: sysmon_proto::Opener,
+    raw: Option<flume::Sender<RawDatagram>>,
+    rejections: Arc<Rejections>,
+}
+
+impl Restarter {
+    /// Bind the socket and start receiving, with a fresh events channel.
+    /// Only once the last receiver has stopped: it holds the port till then.
+    pub fn start(&self) -> std::io::Result<Running> {
+        let (events_tx, events) = flume::bounded(EVENT_QUEUE);
+        let thread = sysmon_ingest::spawn(
+            self.listen,
+            self.opener.clone(),
+            Sinks {
+                events: events_tx,
+                raw: self.raw.clone(),
+                rejections: self.rejections.clone(),
+            },
+        )?;
+        Ok(Running { events, thread })
+    }
 }
 
 /// Why the receive thread ended, for the UI; `None` if it ended because
@@ -73,7 +108,6 @@ pub fn start_live(
     opener: sysmon_proto::Opener,
     recording: Option<Recording>,
 ) -> anyhow::Result<(Live, Option<RecorderHandle>)> {
-    let (events_tx, events_rx) = flume::bounded(EVENT_QUEUE);
     let (raw, handle) = match recording {
         Some(rec) => {
             let (tx, rx) = flume::bounded(RAW_QUEUE);
@@ -87,24 +121,53 @@ pub fn start_live(
     };
     let rejections = Arc::new(Rejections::default());
     let keyed = opener.has_key();
-    let receiver = sysmon_ingest::spawn(
+    let restarter = Restarter {
         listen,
         opener,
-        Sinks {
-            events: events_tx,
-            raw,
-            rejections: rejections.clone(),
-        },
-    )
-    .with_context(|| format!("listening on {listen}"))?;
+        raw,
+        rejections: rejections.clone(),
+    };
+    let running = restarter
+        .start()
+        .with_context(|| format!("listening on {listen}"))?;
     let live = Live {
-        events: events_rx,
         listen,
         keyed,
         rejections,
-        receiver: Some(receiver),
+        running: Some(running),
+        restarter,
     };
     Ok((live, handle))
+}
+
+/// A live receiver on a free localhost port, already stopped (as if its
+/// socket had failed), so it can be restarted.
+#[cfg(test)]
+pub(crate) fn stopped_live() -> Live {
+    let addr = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (mut live, _) = start_live(addr, sysmon_proto::Opener::new(None), None).unwrap();
+    let Running { events, thread } = live.running.take().unwrap();
+    // With nobody reading, the next event it has makes it stop.
+    drop(events);
+    send_sample(addr, 0);
+    assert!(thread.join().unwrap().is_none());
+    live
+}
+
+/// Send `addr` one complete sample, numbered `seq`.
+#[cfg(test)]
+pub(crate) fn send_sample(addr: SocketAddr, seq: u32) {
+    let system = sysmon_proto::SystemSample {
+        ts_unix_ns: 1 + seq as u64,
+        ..Default::default()
+    };
+    let agent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for d in sysmon_proto::encode_sample(1, 2, seq, &system, &[], &[]).unwrap() {
+        agent.send_to(&d, addr).unwrap();
+    }
 }
 
 fn record(
@@ -212,6 +275,21 @@ mod tests {
         agent: UdpSocket,
         recorder: RecorderHandle,
         _live: super::Live,
+    }
+
+    #[test]
+    fn a_stopped_receiver_can_be_started_again() {
+        let live = super::stopped_live();
+        // The port is free again: a new receiver binds it and gets data.
+        let running = live.restarter.start().expect("rebinds the port");
+        super::send_sample(live.listen, 1);
+        let event = running
+            .events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("data from the new receiver");
+        assert!(matches!(event, Event::Frame(f) if f.seq == 1));
+        // While it runs, it holds the port.
+        assert!(live.restarter.start().is_err());
     }
 
     #[test]
