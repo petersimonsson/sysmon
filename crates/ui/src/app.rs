@@ -93,6 +93,10 @@ const SIDEBAR_EVERY: Duration = Duration::from_secs(1);
 const ORDER_HOLD: Duration = Duration::from_secs(3);
 /// How long a sender whose data was turned away stays on show.
 const REJECTED_RECENT_NS: u64 = 30_000_000_000;
+/// For this long after the monitor wakes from a suspend, a host not heard
+/// from since is shown as waiting for data rather than silent: the
+/// network may take a while to come back. After that it's silent.
+const WAKE_GRACE: Duration = Duration::from_secs(30);
 /// A live host not heard from for this long is dropped, history and all.
 /// Measured while the monitor is awake: hosts can't be heard from while it
 /// sleeps, and an overnight suspend shouldn't wipe every host on waking.
@@ -115,6 +119,17 @@ fn settings_problems(problems: &[String]) -> Option<String> {
 /// One sender turned away, and why: "10.0.0.5: its data is …".
 fn rejected_line(r: &Rejected) -> String {
     format!("{}: {}", r.from, r.reason)
+}
+
+/// The monitor's last wake from a suspend.
+#[derive(Debug, Clone, Copy)]
+struct Woke {
+    /// When it woke, by the wall clock.
+    at_ns: u64,
+    /// How long it was asleep.
+    slept: Duration,
+    /// When it woke, by the monotonic clock, for [`WAKE_GRACE`].
+    at: std::time::Instant,
 }
 
 /// What the app starts with; built in `main` before the window opens.
@@ -283,6 +298,9 @@ pub struct AppState {
     /// error strip, and kept for the notices that would otherwise just
     /// call hosts silent.
     receiver_stopped: Option<String>,
+    /// Watches for the monitor waking from a suspend.
+    wake: crate::wake::Detector,
+    woke: Option<Woke>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
     focus: FocusHandle,
@@ -352,6 +370,15 @@ impl AppState {
                 let alive = this.update_in(cx, |this, window, cx| {
                     if this.view == View::Replay && this.replay_status_changed() {
                         this.sync_timeline(window, cx);
+                        cx.notify();
+                    }
+                    if let Some(suspended) = crate::wake::suspended()
+                        && this.check_wake(
+                            suspended,
+                            std::time::Instant::now(),
+                            sysmon_ingest::unix_now_ns(),
+                        )
+                    {
                         cx.notify();
                     }
                     if this.live_tick(std::time::Instant::now(), sysmon_ingest::unix_now_ns()) {
@@ -428,6 +455,8 @@ impl AppState {
             rejections: start.live.as_ref().map(|l| l.rejections.clone()),
             rejected: Vec::new(),
             receiver_stopped: None,
+            wake: crate::wake::Detector::default(),
+            woke: None,
             live_hosts: BTreeMap::new(),
             live_heard: HashMap::new(),
             replay: None,
@@ -562,6 +591,32 @@ impl AppState {
             return true;
         }
         false
+    }
+
+    /// Feed the time suspended so far ([`crate::wake::suspended`]); whether
+    /// the monitor just woke up, and so needs a redraw.
+    fn check_wake(&mut self, suspended: Duration, now: std::time::Instant, now_ns: u64) -> bool {
+        let Some(slept) = self.wake.check(suspended) else {
+            return false;
+        };
+        tracing::info!(slept = %format::duration(slept.as_nanos() as u64), "woke from suspend");
+        self.woke = Some(Woke {
+            at_ns: now_ns,
+            slept,
+            at: now,
+        });
+        true
+    }
+
+    /// The wake `host` is still waiting for data after: in the Live view,
+    /// within [`WAKE_GRACE`] of waking, and not heard from since.
+    fn waking(&self, host: &HostModel, now: std::time::Instant) -> Option<Woke> {
+        self.woke.filter(|w| {
+            self.view == View::Live
+                && self.receiver_stopped.is_none()
+                && host.last_received_ns < w.at_ns
+                && now.saturating_duration_since(w.at) < WAKE_GRACE
+        })
     }
 
     fn apply_live(&mut self, event: Event, now: std::time::Instant) {
@@ -1047,6 +1102,10 @@ impl AppState {
             };
             let silence = self.silence(host);
             let stale = silence.is_some();
+            // Silent only because the monitor slept: say so, not "no signal".
+            let waking = self
+                .waking(host, std::time::Instant::now())
+                .filter(|_| stale);
             // Not while silent: old figures would pass for current ones.
             let load = (!stale && host.snapshot.mem.total > 0).then(|| {
                 let s = &host.snapshot;
@@ -1055,6 +1114,7 @@ impl AppState {
             // Only what's worth knowing: "0.0% incomplete" on every healthy
             // host was noise, and "incomplete" alone didn't say of what.
             let detail = match silence {
+                Some(_) if waking.is_some() => Some("waiting for data after sleep".into()),
                 Some(ns) if self.view == View::Live => {
                     Some(format!("silent {}", format::duration(ns)))
                 }
@@ -1080,7 +1140,17 @@ impl AppState {
                             .gap_1()
                             // Live: a green dot. Silent: a red "no signal"
                             // icon, which reads without telling the colours apart.
-                            .child(if stale {
+                            .child(if waking.is_some() {
+                                div()
+                                    .id(("host-waking", id as usize))
+                                    .test_support()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .aria_description("waiting for data after sleep")
+                                    .child(icon(IconName::Moon).text_color(theme.muted_foreground))
+                                    .into_any_element()
+                            } else if stale {
                                 div()
                                     .id(("host-silent", id as usize))
                                     .test_support()
@@ -1162,6 +1232,37 @@ impl AppState {
         }
         let silent = self.silence(host)?;
         let theme = cx.theme();
+        if let Some(w) = self.waking(host, std::time::Instant::now()) {
+            let slept_ns = w.slept.as_nanos() as u64;
+            let text = format!(
+                "The monitor was asleep {}–{} ({}); waiting for data from {}. \
+                 Showing its last sample, received {}",
+                format::time(w.at_ns.saturating_sub(slept_ns)),
+                format::time(w.at_ns),
+                format::duration(slept_ns),
+                host.name(),
+                format::time(host.last_received_ns)
+            );
+            return Some(
+                div()
+                    .id("stale-banner")
+                    .test_support()
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .bg(theme.muted)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .aria_description(text.clone())
+                    .child(icon(IconName::Moon).text_color(theme.muted_foreground))
+                    .child(text)
+                    .into_any_element(),
+            );
+        }
         let text = match &self.receiver_stopped {
             Some(why) if self.view == View::Live => format!(
                 "Not receiving any more ({why}): showing {}'s last sample, received {}",
@@ -1191,7 +1292,8 @@ impl AppState {
                 .gap_2()
                 .aria_description(text.clone())
                 .child(icon(IconName::Link2Off).text_color(theme.warning))
-                .child(text),
+                .child(text)
+                .into_any_element(),
         )
     }
 
@@ -4329,7 +4431,8 @@ impl Render for AppState {
 mod tests {
     // Explicit imports: the gpui glob would shadow `#[test]`.
     use super::{
-        AppState, FORGET_AFTER, MAX_LIVE_HOSTS, Panel, Selection, SortKey, Start, View, apply,
+        AppState, FORGET_AFTER, MAX_LIVE_HOSTS, Panel, Selection, SortKey, Start, View, WAKE_GRACE,
+        apply,
     };
     use gpui_kit::Modifiers;
     use sysmon_model::SeriesTarget;
@@ -5909,6 +6012,77 @@ mod tests {
             assert!(notice.starts_with("No data from"), "{notice}");
             // The sidebar marks it with an icon, not just a red dot.
             assert!(w.try_find(("host-silent", 1usize)).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn after_a_wake_hosts_wait_for_data_rather_than_look_silent(cx: &mut TestAppContext) {
+        use std::time::{Duration, Instant};
+        let (window, app) = open(cx);
+        let s = 1_000_000_000u64;
+        let now = sysmon_ingest::unix_now_ns();
+        let heard = |app: &mut AppState, received_ns: u64| {
+            apply(
+                &mut app.live_hosts,
+                sysmon_ingest::Event::Frame(sysmon_proto::Frame {
+                    received_ns,
+                    ..test_frame(1, 0, sampled_at(received_ns))
+                }),
+            );
+        };
+        // Last heard from two hours ago; the monitor slept for those hours
+        // and woke just now.
+        app.update(cx, |app, cx| {
+            app.live_enabled = true;
+            heard(app, now - 7200 * s);
+            app.ensure_selection();
+            assert!(!app.check_wake(Duration::from_secs(10), Instant::now(), now));
+            assert!(app.check_wake(Duration::from_secs(7210), Instant::now(), now));
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("host-waking", 1usize)).is_some(), "a moon");
+            assert!(
+                w.try_find(("host-silent", 1usize)).is_none(),
+                "not 'no signal'"
+            );
+            let banner = w.find("stale-banner");
+            let notice = banner.description().unwrap_or_default();
+            assert!(notice.starts_with("The monitor was asleep"), "{notice}");
+            assert!(notice.contains("(2h00m)"), "{notice}");
+        })
+        .unwrap();
+
+        // Still nothing well after waking: now it really is silent.
+        app.update(cx, |app, cx| {
+            let w = app.woke.as_mut().unwrap();
+            w.at = Instant::now()
+                .checked_sub(WAKE_GRACE + Duration::from_secs(1))
+                .unwrap();
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("host-waking", 1usize)).is_none());
+            assert!(w.try_find(("host-silent", 1usize)).is_some());
+            let banner = w.find("stale-banner");
+            let notice = banner.description().unwrap_or_default();
+            assert!(notice.starts_with("No data from"), "{notice}");
+        })
+        .unwrap();
+
+        // Heard from since waking: back to normal at once.
+        app.update(cx, |app, cx| {
+            app.woke.as_mut().unwrap().at = Instant::now();
+            heard(app, now + s);
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find(("host-waking", 1usize)).is_none());
+            assert!(w.try_find("stale-banner").is_none());
         })
         .unwrap();
     }

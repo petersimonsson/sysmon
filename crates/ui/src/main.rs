@@ -14,6 +14,7 @@ mod pipeline;
 mod recordings;
 mod selection;
 mod shortcuts;
+mod wake;
 mod widgets;
 
 use std::net::SocketAddr;

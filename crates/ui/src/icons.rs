@@ -29,6 +29,8 @@ icon_set!(
     CircleAlert,
     TriangleAlert,
     WifiOff,
+    // The monitor slept.
+    Moon,
     // Replay.
     Play,
     Pause,
