@@ -143,10 +143,17 @@ pub fn nice_size_ceiling(kib: f32) -> f32 {
 }
 
 /// Split a line into runs of consecutive present values.
-pub fn segments(points: &[(u64, Option<f32>)]) -> Vec<Vec<(u64, f32)>> {
+pub fn segments(points: &[(u64, Option<f32>)], max_step_ns: u64) -> Vec<Vec<(u64, f32)>> {
     let mut out: Vec<Vec<(u64, f32)>> = Vec::new();
-    let mut current = Vec::new();
+    let mut current: Vec<(u64, f32)> = Vec::new();
+    let mut last_ts: Option<u64> = None;
     for &(ts, v) in points {
+        // No samples for a while (the monitor asleep, the host or network
+        // down): a line straight across would pass for data.
+        if last_ts.is_some_and(|t| ts.saturating_sub(t) > max_step_ns) && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+        }
+        last_ts = Some(ts);
         match v {
             Some(v) => current.push((ts, v)),
             None if !current.is_empty() => out.push(std::mem::take(&mut current)),
@@ -190,6 +197,8 @@ pub struct ChartSpec {
     pub lines: Rc<Vec<Line>>,
     pub start_ns: u64,
     pub end_ns: u64,
+    /// Samples further apart than this aren't joined up.
+    pub max_step_ns: u64,
     pub y_max: f32,
     pub hover_ns: Option<u64>,
     /// A time to mark with a vertical line (the selected log line), and its colour.
@@ -204,6 +213,7 @@ pub fn chart(spec: ChartSpec, bounds_out: ChartBounds) -> impl IntoElement {
         lines,
         start_ns,
         end_ns,
+        max_step_ns,
         y_max,
         hover_ns,
         mark,
@@ -229,7 +239,7 @@ pub fn chart(spec: ChartSpec, bounds_out: ChartBounds) -> impl IntoElement {
             }
 
             for line in lines.iter() {
-                for seg in segments(&line.points) {
+                for seg in segments(&line.points, max_step_ns) {
                     if let [(ts, v)] = seg[..] {
                         // A lone sample between gaps: draw a dot.
                         window.paint_quad(fill(
@@ -397,10 +407,39 @@ mod tests {
             (5, None),
             (6, None),
         ];
-        assert_eq!(segments(&pts), [vec![(1, 1.0), (2, 2.0)], vec![(4, 4.0)]]);
+        assert_eq!(
+            segments(&pts, u64::MAX),
+            [vec![(1, 1.0), (2, 2.0)], vec![(4, 4.0)]]
+        );
         assert_eq!(value_at(&pts, 2), Some(2.0));
         assert_eq!(value_at(&pts, 4), Some(4.0));
         assert_eq!(value_at(&pts, 3), None, "nearest sample is a gap");
         assert_eq!(value_at(&pts, 100), None);
+    }
+
+    #[test]
+    fn time_gaps_split_lines_too() {
+        let s = 1_000_000_000u64;
+        // 1 s samples, then 3 s apart (a couple lost), then a 3-minute gap.
+        let pts = [
+            (s, Some(1.0)),
+            (2 * s, Some(2.0)),
+            (5 * s, Some(5.0)),
+            (185 * s, Some(9.0)),
+            (186 * s, Some(8.0)),
+        ];
+        assert_eq!(
+            segments(&pts, 3 * s),
+            [
+                vec![(s, 1.0), (2 * s, 2.0), (5 * s, 5.0)],
+                vec![(185 * s, 9.0), (186 * s, 8.0)]
+            ]
+        );
+        // A gap in the values and in time together splits once.
+        let pts = [(s, Some(1.0)), (2 * s, None), (100 * s, Some(3.0))];
+        assert_eq!(
+            segments(&pts, 3 * s),
+            [vec![(s, 1.0)], vec![(100 * s, 3.0)]]
+        );
     }
 }

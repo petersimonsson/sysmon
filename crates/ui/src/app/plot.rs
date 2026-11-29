@@ -14,6 +14,8 @@ pub(super) struct PlotData {
     pub lines: Rc<Vec<graph::Line>>,
     pub start_ns: u64,
     pub end_ns: u64,
+    /// Samples further apart than this aren't joined up.
+    pub max_step_ns: u64,
     pub y_max: f32,
     pub metric: Metric,
     /// The selected log line's time, marked on the chart.
@@ -122,6 +124,7 @@ impl Render for GraphPlot {
                     lines: data.lines.clone(),
                     start_ns: start,
                     end_ns: end,
+                    max_step_ns: data.max_step_ns,
                     y_max: data.y_max,
                     hover_ns,
                     mark: data.log_mark.map(|ts| (ts, theme.warning)),

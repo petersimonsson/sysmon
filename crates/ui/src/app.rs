@@ -93,6 +93,9 @@ const SIDEBAR_EVERY: Duration = Duration::from_secs(1);
 const ORDER_HOLD: Duration = Duration::from_secs(3);
 /// How long a sender whose data was turned away stays on show.
 const REJECTED_RECENT_NS: u64 = 30_000_000_000;
+/// A host is silent once it has missed this many of its intervals, and a
+/// graph line breaks where samples are further apart than that.
+const GAP_INTERVALS: u64 = 3;
 /// For this long after the monitor wakes from a suspend, a host not heard
 /// from since is shown as waiting for data rather than silent: the
 /// network may take a while to come back. After that it's silent.
@@ -1419,9 +1422,8 @@ impl AppState {
 
     /// [`Self::silence`] at monitor time `now`.
     fn silence_at(host: &HostModel, now: u64) -> Option<u64> {
-        let interval_ns = host.info.as_ref().map_or(1000, |i| i.interval_ms) as u64 * 1_000_000;
         let since = now.saturating_sub(host.last_received_ns);
-        (host.last_received_ns == 0 || since > 3 * interval_ns).then_some(since)
+        (host.last_received_ns == 0 || since > GAP_INTERVALS * host.interval_ns()).then_some(since)
     }
 
     /// The header for `host`, `width` wide.
@@ -2697,6 +2699,7 @@ impl AppState {
             lines,
             start_ns: start,
             end_ns: end,
+            max_step_ns: GAP_INTERVALS * host.interval_ns(),
             y_max,
             metric,
             log_mark: self.log_cursor.map(|(_, ts)| ts),
