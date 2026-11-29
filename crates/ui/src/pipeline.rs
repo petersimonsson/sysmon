@@ -47,6 +47,25 @@ pub struct Live {
     pub keyed: bool,
     /// Datagrams it turned away, to say why an agent isn't showing up.
     pub rejections: Arc<Rejections>,
+    /// The receive thread, joined once `events` closes to say why it
+    /// stopped. Taken by the app.
+    pub receiver: Option<std::thread::JoinHandle<sysmon_ingest::Stopped>>,
+}
+
+/// Why the receive thread ended, for the UI; `None` if it ended because
+/// the UI stopped reading, which needs no saying.
+pub fn stopped_reason(joined: std::thread::Result<sysmon_ingest::Stopped>) -> Option<String> {
+    match joined {
+        Ok(Some(e)) => Some(e.to_string()),
+        Ok(None) => None,
+        Err(panic) => Some(
+            panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .map_or_else(|| "it crashed".into(), |m| format!("it crashed: {m}")),
+        ),
+    }
 }
 
 pub fn start_live(
@@ -68,7 +87,7 @@ pub fn start_live(
     };
     let rejections = Arc::new(Rejections::default());
     let keyed = opener.has_key();
-    sysmon_ingest::spawn(
+    let receiver = sysmon_ingest::spawn(
         listen,
         opener,
         Sinks {
@@ -83,6 +102,7 @@ pub fn start_live(
         listen,
         keyed,
         rejections,
+        receiver: Some(receiver),
     };
     Ok((live, handle))
 }
@@ -192,6 +212,20 @@ mod tests {
         agent: UdpSocket,
         recorder: RecorderHandle,
         _live: super::Live,
+    }
+
+    #[test]
+    fn why_the_receiver_stopped() {
+        use super::stopped_reason;
+        let failed = Ok(Some(std::io::Error::other("socket gone")));
+        assert_eq!(stopped_reason(failed).as_deref(), Some("socket gone"));
+        // The UI went away first: nothing to say.
+        assert_eq!(stopped_reason(Ok(None)), None);
+        let panicked = std::thread::spawn(|| -> sysmon_ingest::Stopped { panic!("oops") }).join();
+        assert_eq!(
+            stopped_reason(panicked).as_deref(),
+            Some("it crashed: oops")
+        );
     }
 
     impl Rig {

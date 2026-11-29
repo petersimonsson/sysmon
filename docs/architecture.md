@@ -323,7 +323,9 @@ pub struct Frame {
   when traffic stops), and on such a socket the kernel answers the freezer's
   interruption at suspend with `EINTR` rather than restarting the call. The
   receive loop retries on it, as on a timeout; any other error stops the
-  receiver.
+  receiver. The thread returns the error (`ingest::Stopped`), and ending
+  drops its senders, so the UI sees the events channel close, joins the
+  thread and says why (below).
 
 ## 4. `sysmon-store`: offline storage
 
@@ -505,6 +507,11 @@ buggy or hostile agent can't overflow it (a panic in debug builds).
     process of every sample. With 8 subtree lines a redraw went from 39 to
     2.8 ms. A line is computed afresh when the history no longer matches
     (cleared after a clock step), and all are dropped on a replay reset.
+- **A stopped receiver** is reported, not left to look like every host
+  going silent: when the live events channel closes, the bridge joins the
+  receive thread and shows its error (or panic) in the error strip, the
+  silent-host notice says "Not receiving any more (…)", and the waiting view
+  drops its "start an agent" hint. Restarting sysmon is the only way back.
 - **Live hosts are forgotten** after an hour of silence (their history and
   graph selection with them), and at most 256 are kept, the longest silent
   going first: each can hold tens of MB of history, and without a key anyone

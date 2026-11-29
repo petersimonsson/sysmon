@@ -28,15 +28,22 @@ pub struct Sinks {
     pub rejections: Arc<Rejections>,
 }
 
+/// Why the receive loop ended: the socket failed (`Some`), or whoever read
+/// the events went away (`None`).
+pub type Stopped = Option<std::io::Error>;
+
 /// Bind `addr` and run the receive loop on a dedicated thread.
 ///
 /// Datagrams are authenticated and decrypted with `opener` first; anything
 /// that fails is dropped before it reaches the recorder or the assembler.
+/// The thread ends only if the socket fails or the events channel is
+/// closed; it then drops its senders, so readers see the channel close and
+/// can join the handle to learn why.
 pub fn spawn(
     addr: SocketAddr,
     opener: sysmon_proto::Opener,
     sinks: Sinks,
-) -> std::io::Result<JoinHandle<()>> {
+) -> std::io::Result<JoinHandle<Stopped>> {
     let socket = UdpSocket::bind(addr)?;
     // Wake regularly so partial samples are flushed even when traffic stops.
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
@@ -47,7 +54,7 @@ pub fn spawn(
         .spawn(move || run(socket, opener, sinks))
 }
 
-fn run(socket: UdpSocket, opener: sysmon_proto::Opener, sinks: Sinks) {
+fn run(socket: UdpSocket, opener: sysmon_proto::Opener, sinks: Sinks) -> Stopped {
     let mut rejected = 0u64;
     let mut assembler = Assembler::new(Duration::from_millis(1500));
     let mut buf = vec![0u8; 64 * 1024];
@@ -97,7 +104,7 @@ fn run(socket: UdpSocket, opener: sysmon_proto::Opener, sinks: Sinks) {
             Err(e) if is_transient(&e) => {}
             Err(e) => {
                 tracing::error!(error = %e, "recv failed, stopping receiver");
-                return;
+                return Some(e);
             }
         }
 
@@ -106,7 +113,7 @@ fn run(socket: UdpSocket, opener: sysmon_proto::Opener, sinks: Sinks) {
             match sinks.events.try_send(event) {
                 Ok(()) => {}
                 Err(flume::TrySendError::Full(_)) => dropped += 1,
-                Err(flume::TrySendError::Disconnected(_)) => return,
+                Err(flume::TrySendError::Disconnected(_)) => return None,
             }
         }
         if dropped > 0 && dropped.is_power_of_two() {
