@@ -515,7 +515,11 @@ buggy or hostile agent can't overflow it (a panic in debug builds).
 - **Live hosts are forgotten** after an hour of silence (their history and
   graph selection with them), and at most 256 are kept, the longest silent
   going first: each can hold tens of MB of history, and without a key anyone
-  can send under made-up host IDs.
+  can send under made-up host IDs. Silence here is timed on the monotonic
+  clock (`Instant`), which stops while the monitor is suspended on Linux and
+  macOS, so waking from an overnight sleep doesn't drop every host before
+  it is heard from again. (On Windows `Instant` may count sleep; untried.) The "silent N" figures stay on the wall clock: data really is
+  missing for that long.
 - **Icons** are Lucide's, from gpui-kit's catalog (`icons.rs`): only those
   listed there are embedded, alongside gpui-kit's default set, which its
   own components draw. `icons::icon` checks in debug builds that an icon is
