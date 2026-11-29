@@ -319,6 +319,11 @@ pub struct Frame {
   time, which playback seeks by.
 - Channels are bounded (`flume`). When a consumer falls behind, frames are
   dropped and counted. The socket thread never blocks.
+- **Suspend:** the socket has a read timeout (so partial samples are flushed
+  when traffic stops), and on such a socket the kernel answers the freezer's
+  interruption at suspend with `EINTR` rather than restarting the call. The
+  receive loop retries on it, as on a timeout; any other error stops the
+  receiver.
 
 ## 4. `sysmon-store`: offline storage
 
