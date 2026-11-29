@@ -381,6 +381,15 @@ record := recv_ts_ns:u64le  len:u16le  datagram[len]
   After an unclean stop (SIGKILL, power loss) the next monitor truncates the
   torn tail, rebuilds the index if needed, and appends to the same hour's
   segment; the downtime shows as a gap in replay.
+- **Before sleeping** (Linux, `sleep.rs`): a machine that runs out of
+  battery while suspended would lose the buffered blocks too. While
+  recording, the `sysmon-sleep` thread holds a logind "delay" inhibitor
+  lock (`Inhibit("sleep", …, "delay")` over the system bus, with zbus,
+  which gpui's tree already has). On `PrepareForSleep(true)` it calls
+  `RecorderHandle::flush()`, which writes everything out and keeps
+  recording (at most 2 s; logind waits up to `InhibitDelayMaxSec`), then
+  drops the lock so the system sleeps; on waking it takes the lock again.
+  Without logind it logs that and does nothing.
 
 ## 5. `sysmon-model`: state and data sources
 
@@ -757,6 +766,7 @@ buggy or hostile agent can't overflow it (a panic in debug builds).
 | `sysmon-recorder` | Compress, append and rotate segments; apply retention; write out on stop |
 | `sysmon-replay` (per open recording) | Read and decompress blocks; pace events by the playback clock |
 | `sysmon-signals` | On SIGINT/SIGTERM/SIGHUP, stop the recorder and exit |
+| `sysmon-sleep` (Linux, recording) | Hold a logind delay lock; write out the recording before the system sleeps |
 
 ## Security
 

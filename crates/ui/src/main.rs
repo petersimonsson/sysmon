@@ -14,6 +14,8 @@ mod pipeline;
 mod recordings;
 mod selection;
 mod shortcuts;
+#[cfg(target_os = "linux")]
+mod sleep;
 mod wake;
 mod widgets;
 
@@ -132,6 +134,8 @@ fn main() -> anyhow::Result<()> {
             let (live, recorder) = pipeline::start_live(args.listen, opener(&args)?, recording)?;
             if let Some(r) = &recorder {
                 stop_recording_on_signals(r.clone())?;
+                #[cfg(target_os = "linux")]
+                sleep::flush_before_sleep(r.clone());
             }
             let recording_to = recorder.is_some().then(|| data_dir.clone());
             stopper = recorder;

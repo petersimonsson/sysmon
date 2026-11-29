@@ -35,3 +35,5 @@ toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = "0.13"
+# Already in gpui's tree on Linux (accesskit); only the blocking API is added.
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
