@@ -94,7 +94,9 @@ const ORDER_HOLD: Duration = Duration::from_secs(3);
 /// How long a sender whose data was turned away stays on show.
 const REJECTED_RECENT_NS: u64 = 30_000_000_000;
 /// A live host not heard from for this long is dropped, history and all.
-const FORGET_AFTER_NS: u64 = 3600 * 1_000_000_000;
+/// Measured while the monitor is awake: hosts can't be heard from while it
+/// sleeps, and an overnight suspend shouldn't wipe every host on waking.
+const FORGET_AFTER: Duration = Duration::from_secs(3600);
 /// At most this many live hosts are kept; past it, the one silent longest
 /// goes. Each can hold tens of MB of history, and without a key anyone can
 /// send datagrams under made-up host IDs.
@@ -188,8 +190,10 @@ pub struct AppState {
     rejections: Option<Arc<Rejections>>,
     rejected: Vec<Rejected>,
     live_hosts: BTreeMap<u64, HostModel>,
-    /// When the monitor last got anything from each live host (its clock).
-    live_heard: HashMap<u64, u64>,
+    /// When the monitor last got anything from each live host, on its
+    /// monotonic clock (`Instant`), which stops while the system is
+    /// suspended on Linux and macOS.
+    live_heard: HashMap<u64, std::time::Instant>,
     replay: Option<ReplaySession>,
     next_session: u64,
     /// Where live data is recorded, if it is.
@@ -314,7 +318,7 @@ impl AppState {
                     let batch: Vec<Event> =
                         std::iter::once(first).chain(events.try_iter()).collect();
                     let alive = this.update(cx, |this, cx| {
-                        if this.apply_live_batch(batch, sysmon_ingest::unix_now_ns()) {
+                        if this.apply_live_batch(batch, std::time::Instant::now()) {
                             cx.notify();
                         }
                     });
@@ -506,7 +510,7 @@ impl AppState {
     /// redrawing for every host's sample cost a full redraw (about 2.4 ms)
     /// per host per second. Other hosts' samples only change the sidebar,
     /// which [`Self::live_tick`] redraws once a second.
-    fn apply_live_batch(&mut self, batch: Vec<Event>, now: u64) -> bool {
+    fn apply_live_batch(&mut self, batch: Vec<Event>, now: std::time::Instant) -> bool {
         let hosts_before: Vec<u64> = self.live_hosts.keys().copied().collect();
         let selected_before = self.selected;
         let mut touches_selected = false;
@@ -560,19 +564,20 @@ impl AppState {
         false
     }
 
-    fn apply_live(&mut self, event: Event, now: u64) {
+    fn apply_live(&mut self, event: Event, now: std::time::Instant) {
         self.live_heard.insert(event.host_id(), now);
         apply(&mut self.live_hosts, event);
     }
 
-    /// Drop live hosts silent for [`FORGET_AFTER_NS`], then the longest
+    /// Drop live hosts silent for [`FORGET_AFTER`], then the longest
     /// silent while there are more than [`MAX_LIVE_HOSTS`].
-    fn forget_hosts(&mut self, now: u64) {
-        let heard = |id: &u64| self.live_heard.get(id).copied().unwrap_or(0);
+    fn forget_hosts(&mut self, now: std::time::Instant) {
+        // `None`: never heard from, so the longest silent.
+        let heard = |id: &u64| self.live_heard.get(id).copied();
         let mut gone: Vec<u64> = self
             .live_hosts
             .keys()
-            .filter(|id| now.saturating_sub(heard(id)) > FORGET_AFTER_NS)
+            .filter(|id| heard(id).is_none_or(|t| now.saturating_duration_since(t) > FORGET_AFTER))
             .copied()
             .collect();
         let left = self.live_hosts.len() - gone.len();
@@ -4324,7 +4329,7 @@ impl Render for AppState {
 mod tests {
     // Explicit imports: the gpui glob would shadow `#[test]`.
     use super::{
-        AppState, FORGET_AFTER_NS, MAX_LIVE_HOSTS, Panel, Selection, SortKey, Start, View, apply,
+        AppState, FORGET_AFTER, MAX_LIVE_HOSTS, Panel, Selection, SortKey, Start, View, apply,
     };
     use gpui_kit::Modifiers;
     use sysmon_model::SeriesTarget;
@@ -6105,20 +6110,29 @@ mod tests {
                 sends_threads: false,
             },
         };
-        let hour = FORGET_AFTER_NS;
+        let hour = FORGET_AFTER;
+        let t0 = std::time::Instant::now();
         app.update(cx, |app, _| {
-            app.apply_live(info(1), 1_000);
-            app.apply_live(info(2), 1_000 + hour);
+            app.apply_live(info(1), t0);
+            // An hour of awake time, not of wall time: the monitor's
+            // monotonic clock stops while it is suspended, so waking from
+            // a long sleep doesn't count as hosts having been silent.
+            app.forget_hosts(t0 + hour);
+            assert!(app.live_hosts.contains_key(&1), "not quite an hour yet");
+            app.apply_live(info(2), t0 + hour);
             app.selections.insert((View::Live, 1), Selection::default());
-            app.forget_hosts(1_000 + hour + 1);
+            app.forget_hosts(t0 + hour + std::time::Duration::from_nanos(1));
             assert_eq!(app.live_hosts.keys().copied().collect::<Vec<_>>(), [2]);
             assert!(!app.selections.contains_key(&(View::Live, 1)));
 
             // A flood of host IDs: the longest silent go first.
             for id in 10..10 + MAX_LIVE_HOSTS as u64 + 5 {
-                app.apply_live(info(id), 2 * hour + id);
+                app.apply_live(
+                    info(id),
+                    t0 + 2 * hour + std::time::Duration::from_nanos(id),
+                );
             }
-            app.forget_hosts(2 * hour + 1_000);
+            app.forget_hosts(t0 + 2 * hour + std::time::Duration::from_nanos(1_000));
             assert_eq!(app.live_hosts.len(), MAX_LIVE_HOSTS);
             assert!(!app.live_hosts.contains_key(&2));
             assert!(
@@ -6146,9 +6160,10 @@ mod tests {
         };
         app.update(cx, |app, _| {
             // IDs are hashes, unrelated to the names.
-            app.apply_live(info(3, "alpha"), 1);
-            app.apply_live(info(1, "Charlie"), 1);
-            app.apply_live(info(2, "bravo"), 1);
+            let now = std::time::Instant::now();
+            app.apply_live(info(3, "alpha"), now);
+            app.apply_live(info(1, "Charlie"), now);
+            app.apply_live(info(2, "bravo"), now);
             assert_eq!(app.host_order(), [3, 2, 1]);
             app.ensure_selection();
             assert_eq!(app.selected, Some(3));
@@ -8006,12 +8021,12 @@ mod tests {
         let now = 100 * s;
         app.update(cx, |a, _| {
             // New hosts change the list: redraw.
-            assert!(a.apply_live_batch(vec![sample(1, 0, now), sample(2, 0, now)], now));
+            assert!(a.apply_live_batch(vec![sample(1, 0, now), sample(2, 0, now)], t0));
             assert_eq!(a.selected, Some(1));
             // The selected host's sample: redraw at once.
-            assert!(a.apply_live_batch(vec![sample(1, 1, now)], now));
+            assert!(a.apply_live_batch(vec![sample(1, 1, now)], t0));
             // Another host's: not at once, but the sidebar is out of date...
-            assert!(!a.apply_live_batch(vec![sample(2, 1, now)], now));
+            assert!(!a.apply_live_batch(vec![sample(2, 1, now)], t0));
             // ... and the next tick, a second on, redraws it, once.
             assert!(!a.live_tick(t0, now), "not yet a second since the last");
             let t1 = a.sidebar_drawn + std::time::Duration::from_secs(1);
@@ -8028,7 +8043,7 @@ mod tests {
             assert!(a.live_tick(t2 + std::time::Duration::from_secs(1), later + s));
             // Not in the Recording view.
             a.view = View::Replay;
-            assert!(!a.apply_live_batch(vec![sample(1, 2, now)], now));
+            assert!(!a.apply_live_batch(vec![sample(1, 2, now)], t0));
             assert!(!a.live_tick(t2 + std::time::Duration::from_secs(5), later));
         });
     }
