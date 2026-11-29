@@ -167,6 +167,12 @@ impl HostModel {
         self.info.as_ref().is_some_and(|i| i.sends_threads)
     }
 
+    /// How often the agent samples, from its `HostInfo` (1 s until that
+    /// arrives).
+    pub fn interval_ns(&self) -> u64 {
+        u64::from(self.info.as_ref().map_or(1000, |i| i.interval_ms)) * 1_000_000
+    }
+
     pub fn name(&self) -> String {
         self.info
             .as_ref()

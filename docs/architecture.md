@@ -508,6 +508,10 @@ buggy or hostile agent can't overflow it (a panic in debug builds).
     slices of at most 8 ms with frames drawn between, and anything queued
     before the last reset is skipped. Measured with 10 hosts: 986 ms of
     work in 92 slices, the longest 12 ms.
+  - Graph lines break where a value is missing, and where samples are
+    more than 3 of the host's intervals apart (the same test that makes a
+    host silent), so a sleep or outage inside the window isn't drawn as a
+    straight line across it.
   - Graph lines are kept between redraws (`graph::LineCache`, per view,
     host, target and metric) and extended by the samples added since, as
     the chart redraws on every mouse move; a subtree's line walks every
