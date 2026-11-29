@@ -9,6 +9,11 @@ use sysmon_proto::{CpuCounters, Frame, HostInfo, MemInfo, ProcKey, ProcMeta, Sys
 /// clock's means the wall clock was stepped.
 const CLOCK_STEP_NS: i128 = 2_000_000_000;
 
+/// Rates aren't computed across a gap longer than this many of the host's
+/// intervals, or [`MIN_RATE_GAP_NS`] if that's longer.
+const RATE_GAP_INTERVALS: u64 = 10;
+const MIN_RATE_GAP_NS: u64 = 30_000_000_000;
+
 /// Number of history points kept for sparklines and process graphs.
 pub const HISTORY_LEN: usize = 600;
 /// The time [`HISTORY_LEN`] covers at the default 1 Hz sampling.
@@ -243,6 +248,22 @@ impl HostModel {
         let page_kib = self.info.as_ref().map_or(4, |i| i.page_size / 1024) as u64;
 
         let prev = self.prev.take().filter(comparable);
+        // After a long gap (the monitor asleep, the network down, the agent
+        // stopped), rates would be averages over all of it, passing for
+        // current figures. Start afresh instead, as after a reboot, and
+        // leave this sample out of the graphs, where its rate-less zeros
+        // would show as a dip.
+        let max_gap_ns = self
+            .info
+            .as_ref()
+            .map_or(0, |i| {
+                u64::from(i.interval_ms) * 1_000_000 * RATE_GAP_INTERVALS
+            })
+            .max(MIN_RATE_GAP_NS);
+        let after_gap = prev
+            .as_ref()
+            .is_some_and(|p| clock.saturating_sub(p.clock) > max_gap_ns);
+        let prev = prev.filter(|_| !after_gap);
         let dt_s = prev
             .as_ref()
             .map(|p| clock.saturating_sub(p.clock) as f64 / 1e9)
@@ -383,40 +404,42 @@ impl HostModel {
             })
             .collect();
         points.sort_by_key(|p| p.key);
-        self.proc_history.push_back(ProcFrame {
-            ts_unix_ns: ts,
-            mem_total_kib: system.mem.total,
-            procs: points,
-            threads: {
-                let mut t: Vec<ThreadPoint> = threads
-                    .iter()
-                    .filter(|t| !t.stale)
-                    .map(|t| ThreadPoint {
-                        key: t.key,
-                        tgid: t.tgid,
-                        cpu_pct: t.cpu_pct,
-                    })
-                    .collect();
-                t.sort_by_key(|t| t.key);
-                t
-            },
-        });
-        while self.proc_history.len() > HISTORY_LEN {
-            self.proc_history.pop_front();
-        }
-
         let mem = system.mem;
-        self.history.push_back(HistoryPoint {
-            ts_unix_ns: ts,
-            cpu_pct: cpu_pct.first().copied().unwrap_or(0.0),
-            mem_used_kib: mem.total.saturating_sub(mem.available),
-            net_rx_bytes_per_s: net.iter().map(|n| n.rx_bytes_per_s).sum(),
-            net_tx_bytes_per_s: net.iter().map(|n| n.tx_bytes_per_s).sum(),
-            disk_read_bytes_per_s: disks.iter().map(|d| d.read_bytes_per_s).sum(),
-            disk_write_bytes_per_s: disks.iter().map(|d| d.write_bytes_per_s).sum(),
-        });
-        while self.history.len() > HISTORY_LEN {
-            self.history.pop_front();
+        if !after_gap {
+            self.proc_history.push_back(ProcFrame {
+                ts_unix_ns: ts,
+                mem_total_kib: system.mem.total,
+                procs: points,
+                threads: {
+                    let mut t: Vec<ThreadPoint> = threads
+                        .iter()
+                        .filter(|t| !t.stale)
+                        .map(|t| ThreadPoint {
+                            key: t.key,
+                            tgid: t.tgid,
+                            cpu_pct: t.cpu_pct,
+                        })
+                        .collect();
+                    t.sort_by_key(|t| t.key);
+                    t
+                },
+            });
+            while self.proc_history.len() > HISTORY_LEN {
+                self.proc_history.pop_front();
+            }
+
+            self.history.push_back(HistoryPoint {
+                ts_unix_ns: ts,
+                cpu_pct: cpu_pct.first().copied().unwrap_or(0.0),
+                mem_used_kib: mem.total.saturating_sub(mem.available),
+                net_rx_bytes_per_s: net.iter().map(|n| n.rx_bytes_per_s).sum(),
+                net_tx_bytes_per_s: net.iter().map(|n| n.tx_bytes_per_s).sum(),
+                disk_read_bytes_per_s: disks.iter().map(|d| d.read_bytes_per_s).sum(),
+                disk_write_bytes_per_s: disks.iter().map(|d| d.write_bytes_per_s).sum(),
+            });
+            while self.history.len() > HISTORY_LEN {
+                self.history.pop_front();
+            }
         }
 
         self.snapshot = Snapshot {
@@ -587,6 +610,72 @@ mod tests {
         assert_eq!(s.disks[0].busy_pct, 25.0);
         assert_eq!(m.history.len(), 2);
         assert_eq!(m.history[1].net_rx_bytes_per_s, 1000.0);
+    }
+
+    #[test]
+    fn rates_start_afresh_after_a_long_gap() {
+        let mut m = HostModel::new(1);
+        m.apply(frame(0, 100, 0, 0, vec![proc(10, 0)], true));
+        m.apply(frame(1, 101, 50, 50, vec![proc(10, 50)], true));
+        assert_eq!(m.history.len(), 2);
+        // The monitor slept for an hour; the process was busy all along.
+        // Averaged over the hour, its rates would pass for current ones.
+        let hour = 3600;
+        m.apply(frame(
+            2,
+            101 + hour,
+            50 + hour * 100,
+            50,
+            vec![proc(10, 50 + hour * 100)],
+            true,
+        ));
+        assert_eq!(m.snapshot.cpu_pct, vec![0.0]);
+        assert_eq!(m.snapshot.procs[0].cpu_pct, 0.0);
+        assert!(m.snapshot.net.is_empty() && m.snapshot.disks.is_empty());
+        assert_eq!(m.history.len(), 2, "not graphed: it has no rates");
+        assert_eq!(m.proc_history.len(), 2);
+        // The next sample has rates again, from the one after the gap.
+        m.apply(frame(
+            3,
+            102 + hour,
+            125 + hour * 100,
+            75,
+            vec![proc(10, 100 + hour * 100)],
+            true,
+        ));
+        assert_eq!(m.snapshot.cpu_pct, vec![75.0]);
+        assert_eq!(m.snapshot.procs[0].cpu_pct, 50.0);
+        assert_eq!(m.snapshot.net[0].rx_bytes_per_s, 1000.0);
+        assert_eq!(m.history.len(), 3);
+    }
+
+    #[test]
+    fn the_gap_allowed_follows_the_hosts_interval() {
+        let mut m = HostModel::new(1);
+        m.apply(Event::HostInfo {
+            host_id: 1,
+            info: HostInfo {
+                hostname: "h".into(),
+                kernel: "6".into(),
+                cpu_count: 1,
+                mem_total_kib: 1 << 20,
+                clk_tck: 100,
+                page_size: 4096,
+                interval_ms: 10_000,
+                sends_threads: false,
+            },
+        });
+        m.apply(frame(0, 100, 0, 0, vec![proc(10, 0)], true));
+        // 60 s: six intervals of 10 s, so a few lost samples, not a gap.
+        m.apply(frame(6, 160, 3000, 3000, vec![proc(10, 3000)], true));
+        assert_eq!(m.snapshot.cpu_pct, vec![50.0]);
+        assert_eq!(m.snapshot.procs[0].cpu_pct, 50.0);
+        assert_eq!(m.history.len(), 2);
+        // 30 s at the default 1 s interval is a few lost samples too.
+        let mut m = HostModel::new(1);
+        m.apply(frame(0, 100, 0, 0, vec![], true));
+        m.apply(frame(30, 130, 1500, 1500, vec![], true));
+        assert_eq!(m.snapshot.cpu_pct, vec![50.0]);
     }
 
     #[test]
