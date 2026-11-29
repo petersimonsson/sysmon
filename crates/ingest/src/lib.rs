@@ -94,11 +94,7 @@ fn run(socket: UdpSocket, opener: sysmon_proto::Opener, sinks: Sinks) {
                     }
                 }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+            Err(e) if is_transient(&e) => {}
             Err(e) => {
                 tracing::error!(error = %e, "recv failed, stopping receiver");
                 return;
@@ -119,4 +115,30 @@ fn run(socket: UdpSocket, opener: sysmon_proto::Opener, sinks: Sinks) {
     }
 }
 
+/// Whether a `recv_from` error just means "try again". Besides the read
+/// timeout firing, that includes `EINTR`: on a socket with a timeout, the
+/// kernel returns it rather than restarting the call when the task is
+/// interrupted, as the freezer does to every task when the system suspends.
+fn is_transient(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+    matches!(e.kind(), WouldBlock | TimedOut | Interrupted)
+}
+
 pub use sysmon_proto::unix_now_ns;
+
+#[cfg(test)]
+mod tests {
+    use super::is_transient;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn timeouts_and_interrupts_are_retried() {
+        // EINTR (4 on Linux, macOS and BSD) from a suspend must not stop
+        // the receiver.
+        assert!(is_transient(&Error::from_raw_os_error(4)));
+        assert!(is_transient(&Error::from(ErrorKind::Interrupted)));
+        assert!(is_transient(&Error::from(ErrorKind::WouldBlock)));
+        assert!(is_transient(&Error::from(ErrorKind::TimedOut)));
+        assert!(!is_transient(&Error::from(ErrorKind::PermissionDenied)));
+    }
+}
