@@ -275,6 +275,10 @@ pub struct AppState {
     shown_status: Option<ReplayStatus>,
     scroll: UniformListScrollHandle,
     error: Option<String>,
+    /// Why live data stopped being received, once it has: shown in the
+    /// error strip, and kept for the notices that would otherwise just
+    /// call hosts silent.
+    receiver_stopped: Option<String>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
     focus: FocusHandle,
@@ -288,7 +292,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut start: Start, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter processes"));
         let log_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter logs"));
         let timeline = cx.new(|_| {
@@ -300,7 +304,9 @@ impl AppState {
         });
 
         let mut tasks = Vec::new();
-        if let Some(events) = start.live.as_ref().map(|l| l.events.clone()) {
+        if let Some(live) = start.live.as_mut() {
+            let events = live.events.clone();
+            let receiver = live.receiver.take();
             tasks.push(cx.spawn(async move |this, cx| {
                 // Wait for one event, then drain whatever else is queued so a
                 // burst becomes a single repaint.
@@ -313,8 +319,21 @@ impl AppState {
                         }
                     });
                     if alive.is_err() {
-                        break;
+                        return;
                     }
+                }
+                // The channel closed, so the receive thread has ended (or is
+                // just ending): say why, or every host just looks silent.
+                let Some(receiver) = receiver else { return };
+                let joined = cx
+                    .background_executor()
+                    .spawn(async move { receiver.join() })
+                    .await;
+                if let Some(why) = crate::pipeline::stopped_reason(joined) {
+                    let _ = this.update(cx, |this, cx| {
+                        this.receiver_stopped(why);
+                        cx.notify();
+                    });
                 }
             }));
         }
@@ -404,6 +423,7 @@ impl AppState {
             listen: start.live.as_ref().map(|l| (l.listen, l.keyed)),
             rejections: start.live.as_ref().map(|l| l.rejections.clone()),
             rejected: Vec::new(),
+            receiver_stopped: None,
             live_hosts: BTreeMap::new(),
             live_heard: HashMap::new(),
             replay: None,
@@ -1137,12 +1157,19 @@ impl AppState {
         }
         let silent = self.silence(host)?;
         let theme = cx.theme();
-        let text = format!(
-            "No data from {} for {}: showing its last sample, received {}",
-            host.name(),
-            format::duration(silent),
-            format::time(host.last_received_ns)
-        );
+        let text = match &self.receiver_stopped {
+            Some(why) if self.view == View::Live => format!(
+                "Not receiving any more ({why}): showing {}'s last sample, received {}",
+                host.name(),
+                format::time(host.last_received_ns)
+            ),
+            _ => format!(
+                "No data from {} for {}: showing its last sample, received {}",
+                host.name(),
+                format::duration(silent),
+                format::time(host.last_received_ns)
+            ),
+        };
         Some(
             div()
                 .id("stale-banner")
@@ -1212,7 +1239,24 @@ impl AppState {
             .gap_2()
             .text_sm()
             .text_color(theme.muted_foreground)
-            .child(div().text_base().child("Waiting for agents…"));
+            .child(div().text_base().child(if self.receiver_stopped.is_some() {
+                "Not receiving"
+            } else {
+                "Waiting for agents…"
+            }));
+        if let Some(why) = &self.receiver_stopped {
+            // Nothing can arrive, so don't suggest starting an agent.
+            return col.child(
+                div()
+                    .id("waiting-stopped")
+                    .test_support()
+                    .text_color(theme.danger)
+                    .aria_description(why.clone())
+                    .child(format!(
+                        "Stopped receiving ({why}). Restart sysmon to receive again."
+                    )),
+            );
+        }
         if let Some((addr, keyed)) = self.listen {
             let target = if addr.ip().is_unspecified() {
                 format!("<this machine>:{}", addr.port())
@@ -2273,6 +2317,18 @@ impl AppState {
     /// Show `text` in the error strip (until dismissed).
     pub(crate) fn set_error(&mut self, text: String) {
         self.error = Some(text);
+    }
+
+    /// The receive thread ended for `why`: nothing more will arrive until
+    /// sysmon is restarted.
+    fn receiver_stopped(&mut self, why: String) {
+        let on = self
+            .listen
+            .map_or_else(String::new, |(addr, _)| format!(" on UDP {addr}"));
+        self.set_error(format!(
+            "Stopped receiving{on} ({why}); restart sysmon to receive again"
+        ));
+        self.receiver_stopped = Some(why);
     }
 
     /// Settings → Keyboard Shortcuts…: the shortcut editor, on the keys in
@@ -5848,6 +5904,55 @@ mod tests {
             assert!(notice.starts_with("No data from"), "{notice}");
             // The sidebar marks it with an icon, not just a red dot.
             assert!(w.try_find(("host-silent", 1usize)).is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_receiver_is_reported_not_taken_for_silent_hosts(cx: &mut TestAppContext) {
+        let (window, app) = open(cx);
+        app.update(cx, |app, cx| {
+            app.live_enabled = true;
+            app.listen = Some(("0.0.0.0:9876".parse().unwrap(), false));
+            app.receiver_stopped("Bad file descriptor".into());
+            cx.notify();
+        });
+        app.read_with(cx, |app, _| {
+            let e = app.error.clone().unwrap_or_default();
+            assert!(
+                e.contains("on UDP 0.0.0.0:9876 (Bad file descriptor)"),
+                "{e}"
+            );
+        });
+        // No hosts yet: the waiting view says so rather than how to start one.
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("waiting-stopped").is_some());
+            assert!(w.try_find("waiting-command").is_none());
+        })
+        .unwrap();
+
+        // A host heard from before: its notice says why nothing comes.
+        let now = sysmon_ingest::unix_now_ns();
+        app.update(cx, |app, cx| {
+            apply(
+                &mut app.live_hosts,
+                sysmon_ingest::Event::Frame(sysmon_proto::Frame {
+                    received_ns: now - 10_000_000_000,
+                    ..test_frame(1, 0, sampled_at(now))
+                }),
+            );
+            app.ensure_selection();
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            let banner = w.find("stale-banner");
+            let notice = banner.description().unwrap_or_default();
+            assert!(
+                notice.starts_with("Not receiving any more (Bad file descriptor)"),
+                "{notice}"
+            );
         })
         .unwrap();
     }
