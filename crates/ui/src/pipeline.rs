@@ -21,18 +21,37 @@ pub struct Recording {
     pub retention: Retention,
 }
 
-/// Stops the recorder, writing out whatever it has buffered. Cheap to clone.
+/// Writes out what the recorder has buffered, and stops it. Cheap to clone.
 #[derive(Clone)]
 pub struct RecorderHandle {
-    stop: flume::Sender<flume::Sender<()>>,
+    control: flume::Sender<Control>,
+}
+
+/// A request to the recorder thread, answered on the sender once done.
+enum Control {
+    /// Write everything out and keep recording.
+    Flush(flume::Sender<()>),
+    /// Write everything out and stop.
+    Stop(flume::Sender<()>),
 }
 
 impl RecorderHandle {
     /// Write everything received so far to disk and stop recording. Returns
     /// once that's done (or after `timeout`, if the disk is stuck).
     pub fn stop(&self, timeout: Duration) {
+        self.ask(Control::Stop, timeout);
+    }
+
+    /// Write everything received so far to disk, and carry on recording:
+    /// before the system sleeps, which it may not wake from. Returns once
+    /// that's done (or after `timeout`).
+    pub fn flush(&self, timeout: Duration) {
+        self.ask(Control::Flush, timeout);
+    }
+
+    fn ask(&self, request: fn(flume::Sender<()>) -> Control, timeout: Duration) {
         let (done_tx, done_rx) = flume::bounded(1);
-        if self.stop.send(done_tx).is_ok() {
+        if self.control.send_timeout(request(done_tx), timeout).is_ok() {
             let _ = done_rx.recv_timeout(timeout);
         }
     }
@@ -111,11 +130,11 @@ pub fn start_live(
     let (raw, handle) = match recording {
         Some(rec) => {
             let (tx, rx) = flume::bounded(RAW_QUEUE);
-            let (stop, stop_rx) = flume::bounded(1);
+            let (control, control_rx) = flume::bounded(4);
             std::thread::Builder::new()
                 .name("sysmon-recorder".into())
-                .spawn(move || record(rec, rx, stop_rx))?;
-            (Some(tx), Some(RecorderHandle { stop }))
+                .spawn(move || record(rec, rx, control_rx))?;
+            (Some(tx), Some(RecorderHandle { control }))
         }
         None => (None, None),
     };
@@ -170,11 +189,7 @@ pub(crate) fn send_sample(addr: SocketAddr, seq: u32) {
     }
 }
 
-fn record(
-    rec: Recording,
-    rx: flume::Receiver<RawDatagram>,
-    stop: flume::Receiver<flume::Sender<()>>,
-) {
+fn record(rec: Recording, rx: flume::Receiver<RawDatagram>, control: flume::Receiver<Control>) {
     tracing::info!(dir = %rec.dir.display(), ?rec.retention, "recording");
     let mut recorder = Recorder::new(&rec.dir);
     let mut last_flush = Instant::now();
@@ -202,14 +217,26 @@ fn record(
         }
     };
     loop {
-        if let Ok(done) = stop.try_recv() {
+        if let Ok(request) = control.try_recv() {
             // Take what's already queued, then write it all out.
             for raw in rx.try_iter() {
                 append(&mut recorder, raw);
             }
-            write_out(&mut recorder);
-            let _ = done.send(());
-            return;
+            match request {
+                Control::Stop(done) => {
+                    write_out(&mut recorder);
+                    let _ = done.send(());
+                    return;
+                }
+                Control::Flush(done) => {
+                    match recorder.maintain(sysmon_ingest::unix_now_ns()) {
+                        Ok(()) => tracing::debug!("recording flushed"),
+                        Err(e) => tracing::error!(error = %e, "flushing recording failed"),
+                    }
+                    last_flush = Instant::now();
+                    let _ = done.send(());
+                }
+            }
         }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(raw) => append(&mut recorder, raw),
@@ -377,6 +404,34 @@ mod tests {
             .filter(|e| matches!(e, Event::Frame(_)))
             .count();
         assert_eq!(frames, 3, "all samples on disk right after stop()");
+    }
+
+    #[test]
+    fn flushing_writes_out_and_keeps_recording() {
+        let rig = Rig::new("flush");
+        let now = sysmon_ingest::unix_now_ns();
+        let sample = |seq: u32| {
+            let system = sysmon_proto::SystemSample {
+                ts_unix_ns: now + seq as u64 * 1_000_000_000,
+                ..Default::default()
+            };
+            sysmon_proto::encode_sample(1, 2, seq, &system, &[], &[]).unwrap()
+        };
+        let frames = |dir: &std::path::Path| {
+            let mut src = ReplaySource::open(dir).unwrap();
+            std::iter::from_fn(|| src.next_event())
+                .filter(|e| matches!(e, Event::Frame(_)))
+                .count()
+        };
+        rig.send(sample(0));
+        rig.send(sample(1));
+        std::thread::sleep(Duration::from_millis(300));
+        rig.recorder.flush(Duration::from_secs(2));
+        assert_eq!(frames(&rig.dir), 2, "on disk without stopping");
+        // Still recording.
+        rig.send(sample(2));
+        rig.stop();
+        assert_eq!(frames(&rig.dir), 3);
     }
 
     #[test]
