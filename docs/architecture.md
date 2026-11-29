@@ -313,7 +313,7 @@ pub struct Frame {
   being taken for a restart, `HostModel` ignores samples that aren't newer
   than the last one from that boot (by the boot-time clock; section 5). The
   first rates after a restart average over the downtime, as after lost
-  samples.
+  samples, unless it was a long gap (section 5).
 - Standalone messages (`HostInfo`, `ProcMeta`, `Users`, `Logs`) pass straight
   through; `Event::Logs` also carries the boot and the monitor-side receive
   time, which playback seeks by.
@@ -431,6 +431,13 @@ agent or the monitor was offline) are skipped rather than waited out.
   an agent upgraded mid-boot just starts rates afresh. When the wall clock
   jumps by more than 2 s relative to boot time, `history` and `proc_history`
   are cleared, since the graphs' time axis is wall time;
+- **long gaps:** across a gap of more than 10 of the host's intervals (at
+  least 30 s; the monitor asleep, the network or agent down), rates aren't
+  computed: they'd be averages over the whole gap, passing for current
+  figures. Rates start afresh from the sample after it, as after a reboot,
+  and that sample is shown but not graphed, since its rate-less zeros would
+  look like a dip. Shorter gaps, a few lost samples, just make one interval
+  longer;
 - per-process `%CPU = Δ(utime + stime) / clk_tck / Δt`, where each process
   remembers when its ticks were read;
 - after an incomplete frame, the rows that didn't arrive, carried over and
