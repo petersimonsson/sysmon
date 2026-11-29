@@ -519,6 +519,14 @@ buggy or hostile agent can't overflow it (a panic in debug builds).
   receive thread and shows its error (or panic) in the error strip, the
   silent-host notice says "Not receiving any more (…)", and the waiting view
   drops its "start an agent" hint. Restarting sysmon is the only way back.
+- **Waking from suspend:** the 200 ms ticker compares `CLOCK_BOOTTIME` with
+  `CLOCK_MONOTONIC` (`wake.rs`); their difference is the time spent
+  suspended, so a jump of 2 s or more means the monitor just woke. For 30 s
+  of awake time after that, a host not heard from since waking is shown as
+  waiting for data (a moon in the sidebar, "waiting for data after sleep",
+  and a neutral notice saying when the monitor was asleep) rather than red
+  and "silent 8h", since it was the monitor that slept. After that it is
+  silent as usual. Linux only; elsewhere hosts just show as silent.
 - **Live hosts are forgotten** after an hour of silence (their history and
   graph selection with them), and at most 256 are kept, the longest silent
   going first: each can hold tens of MB of history, and without a key anyone

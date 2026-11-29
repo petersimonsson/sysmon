@@ -7237,6 +7237,7 @@ dependencies = [
  "flume 0.11.1",
  "gpui-kit",
  "jiff",
+ "libc",
  "signal-hook",
  "sysmon-ingest",
  "sysmon-model",
