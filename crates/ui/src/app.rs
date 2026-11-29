@@ -301,6 +301,12 @@ pub struct AppState {
     /// error strip, and kept for the notices that would otherwise just
     /// call hosts silent.
     receiver_stopped: Option<String>,
+    /// What the error strip said when it stopped, taken down on a restart.
+    receiver_error: Option<String>,
+    /// Starts receiving again after the receiver stopped.
+    restarter: Option<crate::pipeline::Restarter>,
+    /// Feeds the live hosts from the current receiver.
+    live_task: Option<Task<()>>,
     /// Watches for the monitor waking from a suspend.
     wake: crate::wake::Detector,
     woke: Option<Woke>,
@@ -329,39 +335,11 @@ impl AppState {
         });
 
         let mut tasks = Vec::new();
-        if let Some(live) = start.live.as_mut() {
-            let events = live.events.clone();
-            let receiver = live.receiver.take();
-            tasks.push(cx.spawn(async move |this, cx| {
-                // Wait for one event, then drain whatever else is queued so a
-                // burst becomes a single repaint.
-                while let Ok(first) = events.recv_async().await {
-                    let batch: Vec<Event> =
-                        std::iter::once(first).chain(events.try_iter()).collect();
-                    let alive = this.update(cx, |this, cx| {
-                        if this.apply_live_batch(batch, std::time::Instant::now()) {
-                            cx.notify();
-                        }
-                    });
-                    if alive.is_err() {
-                        return;
-                    }
-                }
-                // The channel closed, so the receive thread has ended (or is
-                // just ending): say why, or every host just looks silent.
-                let Some(receiver) = receiver else { return };
-                let joined = cx
-                    .background_executor()
-                    .spawn(async move { receiver.join() })
-                    .await;
-                if let Some(why) = crate::pipeline::stopped_reason(joined) {
-                    let _ = this.update(cx, |this, cx| {
-                        this.receiver_stopped(why);
-                        cx.notify();
-                    });
-                }
-            }));
-        }
+        let live_task = start
+            .live
+            .as_mut()
+            .and_then(|l| l.running.take())
+            .map(|running| Self::live_bridge(running, cx));
         // Keep the replay position and timeline moving between frames, but
         // only redraw when something changed: a paused or finished replay
         // otherwise cost several times the CPU of a live view with data.
@@ -458,6 +436,8 @@ impl AppState {
             rejections: start.live.as_ref().map(|l| l.rejections.clone()),
             rejected: Vec::new(),
             receiver_stopped: None,
+            receiver_error: None,
+            restarter: start.live.take().map(|l| l.restarter),
             wake: crate::wake::Detector::default(),
             woke: None,
             live_hosts: BTreeMap::new(),
@@ -522,6 +502,7 @@ impl AppState {
             // a typo in [keys] otherwise looks like a key that doesn't work.
             error: settings_problems(&start.config.problems),
             _tasks: tasks,
+            live_task,
             _subscriptions: subscriptions,
         };
         if let Some((handle, path)) = start.replay {
@@ -998,6 +979,17 @@ impl AppState {
                     .on_click(cx.listener(|this, _, _, cx| this.show(View::Live, cx))),
             );
         }
+        if self.receiver_stopped.is_some() && self.restarter.is_some() {
+            bar = bar.child(
+                Button::new("restart-receiver")
+                    .icon(icon(IconName::RotateCcw))
+                    .label("Restart receiving")
+                    .small()
+                    .danger()
+                    .tooltip("The receiver stopped; listen for agents again")
+                    .on_click(cx.listener(|this, _, _, cx| this.restart_receiver(cx))),
+            );
+        }
         if let Some(s) = &self.replay {
             bar = bar
                 .child(
@@ -1363,7 +1355,7 @@ impl AppState {
                     .text_color(theme.danger)
                     .aria_description(why.clone())
                     .child(format!(
-                        "Stopped receiving ({why}). Restart sysmon to receive again."
+                        "Stopped receiving ({why}). Use Restart receiving to listen again."
                     )),
             );
         }
@@ -2428,16 +2420,77 @@ impl AppState {
         self.error = Some(text);
     }
 
-    /// The receive thread ended for `why`: nothing more will arrive until
-    /// sysmon is restarted.
+    /// Feed live events from `running` to the app until its channel
+    /// closes, then say why the receiver stopped.
+    fn live_bridge(running: crate::pipeline::Running, cx: &mut Context<Self>) -> Task<()> {
+        let crate::pipeline::Running { events, thread } = running;
+        cx.spawn(async move |this, cx| {
+            // Wait for one event, then drain whatever else is queued so a
+            // burst becomes a single repaint.
+            while let Ok(first) = events.recv_async().await {
+                let batch: Vec<Event> = std::iter::once(first).chain(events.try_iter()).collect();
+                let alive = this.update(cx, |this, cx| {
+                    if this.apply_live_batch(batch, std::time::Instant::now()) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+            // The channel closed, so the receive thread has ended (or is
+            // just ending): say why, or every host just looks silent.
+            let joined = cx
+                .background_executor()
+                .spawn(async move { thread.join() })
+                .await;
+            if let Some(why) = crate::pipeline::stopped_reason(joined) {
+                let _ = this.update(cx, |this, cx| {
+                    this.receiver_stopped(why);
+                    cx.notify();
+                });
+            }
+        })
+    }
+
+    /// The address live data comes to, for messages: " on UDP …".
+    fn listening_on(&self) -> String {
+        self.listen
+            .map_or_else(String::new, |(addr, _)| format!(" on UDP {addr}"))
+    }
+
+    /// The receive thread ended for `why`: nothing more arrives until it is
+    /// restarted ([`Self::restart_receiver`]).
     fn receiver_stopped(&mut self, why: String) {
-        let on = self
-            .listen
-            .map_or_else(String::new, |(addr, _)| format!(" on UDP {addr}"));
-        self.set_error(format!(
-            "Stopped receiving{on} ({why}); restart sysmon to receive again"
-        ));
+        let text = format!("Stopped receiving{} ({why})", self.listening_on());
+        self.set_error(text.clone());
+        self.receiver_error = Some(text);
         self.receiver_stopped = Some(why);
+    }
+
+    /// Restart receiving: bind the socket again and feed the live hosts
+    /// from a new receive thread. Hosts and their history are kept.
+    fn restart_receiver(&mut self, cx: &mut Context<Self>) {
+        let Some(restarter) = &self.restarter else {
+            return;
+        };
+        match restarter.start() {
+            Ok(running) => {
+                tracing::info!("receiving again");
+                if self.error.is_some() && self.error == self.receiver_error {
+                    self.error = None;
+                }
+                self.receiver_error = None;
+                self.receiver_stopped = None;
+                self.live_task = Some(Self::live_bridge(running, cx));
+            }
+            Err(e) => {
+                let text = format!("Couldn't start receiving{} again: {e}", self.listening_on());
+                self.set_error(text.clone());
+                self.receiver_error = Some(text);
+            }
+        }
+        cx.notify();
     }
 
     /// Settings → Keyboard Shortcuts…: the shortcut editor, on the keys in
@@ -6086,6 +6139,46 @@ mod tests {
             w.render_frame(cx);
             assert!(w.try_find(("host-waking", 1usize)).is_none());
             assert!(w.try_find("stale-banner").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_stopped_receiver_can_be_restarted_from_the_toolbar(cx: &mut TestAppContext) {
+        let (window, app) = open(cx);
+        let live = crate::pipeline::stopped_live();
+        // Something else takes the port meanwhile: the restart fails, says
+        // why, and can be tried again.
+        let squatter = std::net::UdpSocket::bind(live.listen).unwrap();
+        app.update(cx, |app, cx| {
+            app.live_enabled = true;
+            app.listen = Some((live.listen, false));
+            app.restarter = Some(live.restarter);
+            app.receiver_stopped("Bad file descriptor".into());
+            cx.notify();
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("restart-receiver").is_some());
+        })
+        .unwrap();
+        app.update(cx, |app, cx| app.restart_receiver(cx));
+        app.read_with(cx, |app, _| {
+            let e = app.error.clone().unwrap_or_default();
+            assert!(e.starts_with("Couldn't start receiving on UDP"), "{e}");
+            assert!(app.receiver_stopped.is_some());
+        });
+
+        // Once the port is free, it restarts, and the message goes.
+        drop(squatter);
+        app.update(cx, |app, cx| app.restart_receiver(cx));
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.error, None);
+            assert_eq!(app.receiver_stopped, None);
+        });
+        cx.update_window(window, |_, w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("restart-receiver").is_none());
         })
         .unwrap();
     }

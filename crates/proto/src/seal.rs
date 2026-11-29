@@ -146,6 +146,7 @@ impl Sealer {
 }
 
 /// Receiver side: authenticates and decrypts datagrams.
+#[derive(Clone)]
 pub struct Opener {
     cipher: Option<XChaCha20Poly1305>,
 }
