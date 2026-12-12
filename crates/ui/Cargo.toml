@@ -26,6 +26,7 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 zbus.workspace = true
+futures-lite.workspace = true
 
 [build-dependencies]
 sysmon-notices-build.workspace = true

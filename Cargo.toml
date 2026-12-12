@@ -5,8 +5,6 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-# The UI's minimum, set by gpui (tested with 1.98; 1.93 can't build it).
-# The agent and what it uses need less: see their manifests.
 rust-version = "1.98"
 publish = false
 license = "MIT OR Apache-2.0"
@@ -23,8 +21,9 @@ anyhow = "1"
 chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
-flume = "0.11"
-gpui-kit = "0.10"
+flume = "0.12"
+futures-lite = "2"
+gpui-kit = "0.13"
 jiff = "1"
 signal-hook = "0.4"
 libc = "0.2"
@@ -34,6 +33,5 @@ thiserror = "2"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zstd = "0.13"
-# Already in gpui's tree on Linux (accesskit); only the blocking API is added.
-zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+zstd = "0.14"
+zbus = { version = "6.6", default-features = false, features = ["default-rt", "proxy"] }

@@ -167,10 +167,17 @@ fn main() -> anyhow::Result<()> {
                 .detach();
             }
             let options = window_options(Bounds::centered(None, size(px(1200.), px(800.)), cx));
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let opening = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| app::AppState::new(start, window, cx))
+            });
+            // With no window there is no way to see or stop the recording.
+            cx.spawn(async move |cx| {
+                if let Err(e) = opening.await {
+                    tracing::error!(error = %e, "failed to open window");
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .expect("failed to open window");
+            .detach();
             cx.activate(true);
         });
     Ok(())

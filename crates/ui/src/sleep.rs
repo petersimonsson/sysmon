@@ -10,8 +10,8 @@
 
 use std::time::Duration;
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::OwnedFd;
+use futures_lite::StreamExt;
+use zbus::{Connection, OwnedFd, Proxy, block_on};
 
 use crate::pipeline::RecorderHandle;
 
@@ -32,27 +32,31 @@ pub fn flush_before_sleep(recorder: RecorderHandle) {
     }
 }
 
+// Each call to zbus is driven with `block_on` on this thread, one at a time,
+// so that writing out and taking the lock again stay plain function calls.
+// Nothing reads the bus in between; what logind sends meanwhile waits for
+// the next call.
 fn run(recorder: &RecorderHandle) -> zbus::Result<()> {
-    let bus = Connection::system()?;
-    let logind = Proxy::new(
+    let bus = block_on(Connection::system())?;
+    let logind = block_on(Proxy::new(
         &bus,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
-    )?;
+    ))?;
     // Listen first, so no PrepareForSleep can slip by after the lock is taken.
-    let signals = logind.receive_signal("PrepareForSleep")?;
+    let mut signals = block_on(logind.receive_signal("PrepareForSleep"))?;
     let mut gate = Gate {
-        lock: Some(inhibit(&logind)?),
+        lock: Some(block_on(inhibit(&logind))?),
     };
     tracing::debug!("holding off sleep to write out the recording");
-    for signal in signals {
+    while let Some(signal) = block_on(signals.next()) {
         let starting: bool = signal.body().deserialize()?;
         gate.prepare_for_sleep(
             starting,
             || recorder.flush(FLUSH_TIMEOUT),
             || {
-                inhibit(&logind)
+                block_on(inhibit(&logind))
                     .inspect_err(|e| tracing::warn!(error = %e, "couldn't hold off sleep again"))
                     .ok()
             },
@@ -62,11 +66,13 @@ fn run(recorder: &RecorderHandle) -> zbus::Result<()> {
 }
 
 /// Take a lock that makes logind wait before sleeping, until it is dropped.
-fn inhibit(logind: &Proxy) -> zbus::Result<OwnedFd> {
-    logind.call(
-        "Inhibit",
-        &("sleep", "sysmon", "Writing out the recording", "delay"),
-    )
+async fn inhibit(logind: &Proxy<'_>) -> zbus::Result<OwnedFd> {
+    logind
+        .call(
+            "Inhibit",
+            &("sleep", "sysmon", "Writing out the recording", "delay"),
+        )
+        .await
 }
 
 /// The lock, and what to do with it as the system goes to sleep and wakes.
@@ -136,15 +142,15 @@ mod tests {
     #[test]
     #[ignore]
     fn takes_a_delay_lock_from_logind() {
-        let bus = zbus::blocking::Connection::system().unwrap();
-        let logind = zbus::blocking::Proxy::new(
+        let bus = zbus::block_on(zbus::Connection::system()).unwrap();
+        let logind = zbus::block_on(zbus::Proxy::new(
             &bus,
             "org.freedesktop.login1",
             "/org/freedesktop/login1",
             "org.freedesktop.login1.Manager",
-        )
+        ))
         .unwrap();
-        let _lock = super::inhibit(&logind).unwrap();
+        let _lock = zbus::block_on(super::inhibit(&logind)).unwrap();
         let out = std::process::Command::new("systemd-inhibit")
             .args(["--list", "--no-pager"])
             .output()

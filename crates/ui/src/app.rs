@@ -4548,7 +4548,7 @@ mod tests {
         cx: &mut TestAppContext,
         tweak: impl FnOnce(&mut Start),
     ) -> (AnyWindowHandle, Entity<AppState>) {
-        cx.update(|cx| {
+        let opening = cx.update(|cx| {
             gpui_kit::init(cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -4572,8 +4572,12 @@ mod tests {
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| AppState::new(start, window, cx))
             })
+        });
+        // The window opens asynchronously: run what that scheduled, then it is done.
+        cx.run_until_parked();
+        futures_lite::future::block_on(futures_lite::future::poll_once(opening))
+            .expect("test window still opening after run_until_parked")
             .expect("open test window")
-        })
     }
 
     #[gpui_kit::test]
