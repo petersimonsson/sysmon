@@ -72,11 +72,11 @@ jobs:
         with:
           key: msrv-agent
       - run: cargo +1.93 test --locked -p sysmon-agent -p sysmon-proto -p sysmon-notices
-      # Everything, the UI included (the workspace's rust-version, 1.98).
+      # Everything, the UI included (the workspace's rust-version, 1.100).
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.98"
-      - run: cargo +1.98 build --locked --workspace --all-targets
+          toolchain: "1.100"
+      - run: cargo +1.100 build --locked --workspace --all-targets
 
   ui-build:
     name: UI build (${{ matrix.os }})

@@ -18,7 +18,7 @@ See [docs/architecture.md](docs/architecture.md) for how it works inside.
 
 ## Requirements
 
-- **Rust 1.98 or newer** for the UI (gpui needs it), or **1.93 or newer**
+- **Rust 1.100 or newer** for the UI (gpui needs it), or **1.93 or newer**
   for just the agent (`cargo build -p sysmon-agent`). Install it with
   [rustup](https://rustup.rs).
 - **Agent:** Linux (it reads `/proc`). Nothing else.
@@ -410,7 +410,7 @@ on pull requests:
 - formatting (`cargo fmt --check`);
 - clippy with warnings as errors, and all tests, on stable;
 - the minimum Rust versions: the agent's tests on 1.93, and the whole
-  workspace built on 1.98;
+  workspace built on 1.100;
 - a static musl build of the agent, kept as a downloadable artifact for 14
   days.
 

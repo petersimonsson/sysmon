@@ -856,7 +856,7 @@ Implemented, and covered by tests where noted:
   running it.
 - `notices`, `notices-build`: license notices for both binaries (tested).
 - CI (GitHub Actions): formatting, clippy with warnings as errors, all
-  tests, the minimum Rust versions (agent 1.93, workspace 1.98) and the
+  tests, the minimum Rust versions (agent 1.93, workspace 1.100) and the
   static musl agent.
 - Not done yet: a headless recorder binary.
 
