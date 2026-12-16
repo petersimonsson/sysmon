@@ -24,7 +24,7 @@ jobs:
     name: Formatting
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
@@ -35,7 +35,7 @@ jobs:
     name: Dependency checks (cargo-deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Advisories, licenses, bans and sources, as set in deny.toml.
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -45,7 +45,7 @@ jobs:
     name: Clippy and tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the UI's build dependencies
         run: ./.github/install-deps.sh
       - uses: dtolnay/rust-toolchain@master
@@ -61,7 +61,7 @@ jobs:
     name: Minimum Rust versions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the UI's build dependencies
         run: ./.github/install-deps.sh
       # The agent and what it uses (rust-version 1.93 in their manifests).
@@ -86,7 +86,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the UI's build dependencies
         if: runner.os == 'Linux'
         run: ./.github/install-deps.sh
@@ -104,7 +104,7 @@ jobs:
     name: Static agent (musl)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install musl-gcc (zstd-sys builds C code)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - uses: dtolnay/rust-toolchain@master
