@@ -23,7 +23,7 @@ clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 flume = "0.12"
 futures-lite = "2"
-gpui-kit = "0.13"
+gpui-kit = "1.0"
 jiff = "1"
 signal-hook = "0.4"
 libc = "0.2"
