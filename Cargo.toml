@@ -34,4 +34,4 @@ toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zstd = "0.14"
-zbus = { version = "6.9", default-features = false, features = ["default-rt", "proxy"] }
+zbus = { version = "6.11", default-features = false, features = ["default-rt", "proxy"] }
